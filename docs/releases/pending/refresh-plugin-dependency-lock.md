@@ -1,0 +1,1 @@
+The plugin now builds with OpenCode SDK and plugin 1.19.6, Zod 4.6.7 and js-yaml 4.3.2. The Bun lock also selects patched releases of Effect, TOML and cross-spawn for source builds. When installing the plugin as a dependency, the host project controls transitive overrides until the OpenCode packages update their own pins.
