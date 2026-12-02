@@ -23,6 +23,7 @@ import { spawnSync } from 'node:child_process';
 import {
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
 	writeFileSync,
@@ -65,9 +66,16 @@ async function getWindowsExecutor() {
 // ---------------------------------------------------------------------------
 
 function makeTempDir(prefix = 'sbox-ac-'): string {
-	const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+	// Bubblewrap mounts a private tmpfs over /tmp. A host workspace fixture
+	// must live outside that mount for the sandbox and test to see the same file.
+	const parent = isLinux ? os.homedir() : os.tmpdir();
+	const dir = mkdtempSync(path.join(parent, prefix));
 	// mkdtempSync must be wrapped in realpathSync on macOS per AGENTS.md -º7
 	return realpathSync(dir);
+}
+
+function quotePath(value: string): string {
+	return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
 // ---------------------------------------------------------------------------
@@ -416,6 +424,7 @@ describe('AC-004: Curl/wget download to path outside scope fails', () => {
 		async () => {
 			const Executor = await getLinuxExecutor();
 			const scopeDir = makeTempDir('ac004-scope-');
+			const destinationDir = makeTempDir('ac004-destination-');
 
 			try {
 				const executor = new Executor([scopeDir]);
@@ -424,16 +433,18 @@ describe('AC-004: Curl/wget download to path outside scope fails', () => {
 					return;
 				}
 
-				// Attempt to download to /root (outside bwrap mounts)
+				// Use the local OS release file so the result cannot depend on DNS or egress.
+				const destination = path.join(destinationDir, 'copy.txt');
 				const result = spawnWrapped(
 					executor,
-					`curl -o /root/ac004-download.txt https://example.com 2>&1 || true`,
+					`curl -q --proto '=file' -sS -o ${quotePath(destination)} file:///etc/os-release`,
 					[scopeDir],
 				);
 
-				// Should fail — /root is not mounted in bwrap
 				expect(result.success).toBe(false);
+				expect(result.exitCode).toBe(23); // CURLE_WRITE_ERROR
 			} finally {
+				rmSync(destinationDir, { recursive: true, force: true });
 				rmSync(scopeDir, { recursive: true, force: true });
 			}
 		},
@@ -1044,31 +1055,24 @@ describe('AC-010: Full scope = no false positives', () => {
 		async () => {
 			const Executor = await getLinuxExecutor();
 
-			// Use /home as broad scope
-			const broadScope = '/home';
-
-			const executor = new Executor([broadScope]);
-
-			if (!executor.isAvailable()) {
-				return;
-			}
-
-			// Write to a path inside /home (within broad scope) — should succeed
-			const testFile = `/home/ac010-false-positive-${process.pid}.txt`;
-			const result = spawnWrapped(
-				executor,
-				`echo "ac010 legitimate" > "${testFile}"`,
-				[broadScope],
-			);
-
-			// With broad scope, legitimate writes should succeed
-			expect(result.success).toBe(true);
-
-			// Cleanup
+			const workspace = makeTempDir('ac010-workspace-');
 			try {
-				spawnSync(`rm -f "${testFile}"`, { shell: true, encoding: 'utf-8' });
-			} catch {
-				// ignore cleanup errors
+				const executor = new Executor([workspace]);
+				if (!executor.isAvailable()) return;
+
+				// Grant one workspace and write two levels below it.
+				const nested = path.join(workspace, 'project', 'output');
+				mkdirSync(nested, { recursive: true });
+				const testFile = path.join(nested, 'allowed.txt');
+				const result = spawnWrapped(
+					executor,
+					`echo "ac010 legitimate" > ${quotePath(testFile)}`,
+					[workspace],
+				);
+				expect(result.success).toBe(true);
+				expect(readFileSync(testFile, 'utf8').trim()).toBe('ac010 legitimate');
+			} finally {
+				rmSync(workspace, { recursive: true, force: true });
 			}
 		},
 	);
